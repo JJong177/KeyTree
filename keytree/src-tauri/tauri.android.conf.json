@@ -1,0 +1,13 @@
+{
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "KeyTree"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' http://tauri.localhost https://tauri.localhost; script-src 'self' 'wasm-unsafe-eval' http://tauri.localhost https://tauri.localhost; style-src 'self' 'unsafe-inline' http://tauri.localhost https://tauri.localhost; img-src 'self' data: blob: http://tauri.localhost https://tauri.localhost; font-src 'self' data: http://tauri.localhost https://tauri.localhost; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost http://tauri.localhost https://tauri.localhost"
+    }
+  }
+}

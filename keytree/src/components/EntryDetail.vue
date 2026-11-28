@@ -16,6 +16,9 @@ import EntryAvatar from "./EntryAvatar.vue";
 import EmptyState from "./EmptyState.vue";
 import { recordAudit } from "../lib/audit";
 
+const props = withDefaults(defineProps<{ showBack?: boolean }>(), { showBack: false });
+const emit = defineEmits<{ back: [] }>();
+
 const {
   selectedEntry,
   openEditDrawer,
@@ -167,7 +170,31 @@ function historyDate(at: Date | null) { return at ? at.toLocaleString("zh-CN", {
 
 <template>
   <aside class="flex flex-col">
-    <div v-if="selectedEntry" class="flex-1 overflow-y-auto p-4">
+    <div
+      v-if="props.showBack"
+      class="flex shrink-0 items-center justify-between gap-2 border-b border-stone-200 bg-white px-3 py-2.5"
+    >
+      <button
+        type="button"
+        class="inline-flex items-center gap-1.5 rounded-full border border-stone-200 bg-[#faf6f1] px-3 py-1.5 text-sm font-medium text-stone-700 active:bg-stone-200"
+        @click="emit('back')"
+      >
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M15 18l-6-6 6-6" />
+        </svg>
+        返回列表
+      </button>
+      <button
+        v-if="selectedEntry && !selectedEntry.inTrash"
+        type="button"
+        class="rounded-full bg-stone-800 px-3.5 py-1.5 text-xs font-medium text-stone-50 disabled:opacity-50"
+        :disabled="detailMutationBlocked"
+        @click="openEditDrawer(selectedEntry.uuid)"
+      >
+        编辑
+      </button>
+    </div>
+    <div v-if="selectedEntry" class="flex-1 overflow-y-auto p-4 pb-8">
       <!-- 头部 -->
       <div class="mb-4 flex items-start gap-3">
         <!-- 外层只定位；圆形裁剪在内层，↻ 按钮放在裁剪容器外面才不会被裁掉 -->

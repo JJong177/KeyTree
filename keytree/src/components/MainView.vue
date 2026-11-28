@@ -15,11 +15,15 @@ import QuickPanel from "./QuickPanel.vue";
 import SyncQuickBar from "./SyncQuickBar.vue";
 import ClipboardRecognition from "./ClipboardRecognition.vue";
 import { createClipboardCapture, resolveClipboardRecord, type ClipboardChoices, type ClipboardRecognition as Recognition, type ClipboardRecord, type ClipboardSnapshot } from "../lib/clipboard-capture";
+import { biometricShortLabel, isNarrowViewport, platform } from "../lib/platform";
 
 const settingsOpen = ref(false);
 const settingsInitialTab = ref<"security" | "sync">("security");
+const mobilePane = ref<"list" | "detail">("list");
+const mobileDrawerOpen = ref(false);
 function openSettings(tab: "security" | "sync" = "security") {
   if (busy.value || drawer.value.open || bulkInteractionBlocked.value) return;
+  mobileDrawerOpen.value = false;
   settingsInitialTab.value = tab; settingsOpen.value = true;
 }
 const panelOpen = ref(false);
@@ -171,12 +175,61 @@ const {
   clearError,
   vaultPath,
   sidebarView,
+  selectedGroupUuid,
+  selectedUsername,
   setSidebarView,
   selectionMode,
   bulkDialog,
   bulkInteractionBlocked,
   exitBulkSelection,
 } = useVault();
+
+function openMobileDetail(): void {
+  if (!isNarrowViewport.value || selectionMode.value) return;
+  if (mobilePane.value !== "detail") {
+    mobilePane.value = "detail";
+    try {
+      window.history.pushState({ keytreeMobile: "detail" }, "");
+    } catch {
+      // ignore history errors in sandboxed webviews
+    }
+  }
+}
+
+function closeMobileDetail(): void {
+  mobilePane.value = "list";
+}
+
+function onPopState(): void {
+  if (!isNarrowViewport.value) return;
+  if (mobileDrawerOpen.value) {
+    mobileDrawerOpen.value = false;
+    return;
+  }
+  if (mobilePane.value === "detail") {
+    mobilePane.value = "list";
+  }
+}
+
+watch([selectedGroupUuid, selectedUsername], () => {
+  if (isNarrowViewport.value) {
+    mobileDrawerOpen.value = false;
+    mobilePane.value = "list";
+  }
+});
+
+watch(selectedEntry, (entry) => {
+  if (!entry && mobilePane.value === "detail") {
+    mobilePane.value = "list";
+  }
+});
+
+watch(isNarrowViewport, (narrow) => {
+  if (!narrow) {
+    mobileDrawerOpen.value = false;
+    mobilePane.value = "list";
+  }
+});
 
 watch([bulkInteractionBlocked, selectionMode], () => {
   deleteArmed.value = "";
@@ -307,13 +360,17 @@ function onDocPointerDown(event: MouseEvent): void {
 
 onMounted(() => {
   window.addEventListener("keydown", onGlobalKeydown);
+  window.addEventListener("popstate", onPopState);
   document.addEventListener("pointerdown", onDocPointerDown);
-  window.addEventListener("focus", onClipboardFocus);
-  window.addEventListener("blur", clearClipboardRecognition);
-  document.addEventListener("visibilitychange", onClipboardVisibility);
+  if (!platform.isMobile) {
+    window.addEventListener("focus", onClipboardFocus);
+    window.addEventListener("blur", clearClipboardRecognition);
+    document.addEventListener("visibilitychange", onClipboardVisibility);
+  }
 });
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", onGlobalKeydown);
+  window.removeEventListener("popstate", onPopState);
   clearClipboardRecognition();
   clipboardDraft.value = null;
   window.removeEventListener("focus", onClipboardFocus);
@@ -329,20 +386,35 @@ async function onSave() {
 </script>
 
 <template>
-  <div class="flex h-screen flex-col overflow-hidden bg-[#faf6f1] text-stone-800">
+  <div class="app-viewport flex flex-col overflow-hidden bg-[#faf6f1] text-stone-800">
     <!-- 顶栏 -->
     <header
-      class="flex shrink-0 flex-wrap items-center gap-3 border-b border-stone-200 bg-white px-4 py-3"
+      class="safe-top flex shrink-0 flex-wrap items-center gap-2 border-b border-stone-200 bg-white px-3 py-2.5 md:gap-3 md:px-4 md:py-3"
     >
+      <!-- 手机端分组抽屉按钮 -->
+      <button
+        v-if="isNarrowViewport"
+        type="button"
+        class="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-stone-200 bg-[#faf6f1] text-stone-700 active:bg-stone-200"
+        aria-label="打开分组与账号导航"
+        @click="mobileDrawerOpen = true"
+      >
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+          <line x1="4" y1="7" x2="20" y2="7" />
+          <line x1="4" y1="12" x2="20" y2="12" />
+          <line x1="4" y1="17" x2="20" y2="17" />
+        </svg>
+      </button>
+
       <!-- 左上角：当前密码库名（点击弹最近库列表切换） -->
-      <div ref="menuRef" class="relative shrink-0">
+      <div ref="menuRef" class="relative min-w-0 shrink">
         <button
-          class="flex items-center gap-2 rounded-full px-2 py-1.5 -ml-2 transition-colors duration-300 hover:bg-stone-100"
+          class="flex max-w-full items-center gap-1.5 rounded-full px-2 py-1.5 transition-colors duration-300 hover:bg-stone-100 md:-ml-2 md:gap-2"
           title="切换密码库"
           @click.stop="toggleVaultMenu"
         >
           <span
-            class="max-w-[16rem] truncate font-serif text-lg font-semibold text-stone-800"
+            class="max-w-[9rem] truncate font-serif text-base font-semibold text-stone-800 md:max-w-[16rem] md:text-lg"
             :title="vaultPath"
           >
             {{ currentVaultName || "密码库" }}
@@ -361,7 +433,7 @@ async function onSave() {
         <!-- 下拉：最近库列表 -->
         <div
           v-if="vaultMenuOpen"
-          class="absolute left-0 top-full z-30 mt-2 w-80 rounded-[1.25rem] border border-stone-200 bg-white p-2 shadow-sm"
+          class="absolute left-0 top-full z-30 mt-2 w-[min(20rem,calc(100vw-2rem))] rounded-[1.25rem] border border-stone-200 bg-white p-2 shadow-sm"
         >
           <p class="px-3 pb-1 pt-1.5 text-[11px] text-stone-400">
             切换会先锁定当前库（改动都已自动保存）
@@ -401,7 +473,7 @@ async function onSave() {
               class="shrink-0 rounded-full border border-[#8b9d77] bg-[#8b9d77]/15 px-1.5 py-0.5 text-[10px] text-[#5c4033]"
               title="有快速解锁密钥"
             >
-              Hello
+              {{ biometricShortLabel }}
             </span>
           </button>
           <p v-if="!settings.vaults.length" class="px-3 py-3 text-center text-xs text-stone-400">
@@ -410,7 +482,10 @@ async function onSave() {
         </div>
       </div>
 
-      <div class="relative mx-auto w-full max-w-md">
+      <div
+        class="relative w-full md:mx-auto md:max-w-md"
+        :class="isNarrowViewport ? 'order-3 mt-0.5' : ''"
+      >
         <svg
           width="16"
           height="16"
@@ -424,11 +499,11 @@ async function onSave() {
           ref="searchRef"
           v-model="query"
           class="w-full rounded-full border border-stone-200 bg-[#faf6f1] py-2 pl-10 pr-4 text-sm text-stone-800 placeholder:text-stone-400 transition-all duration-300 focus:border-stone-400 focus:outline-none focus:ring-2 focus:ring-stone-200"
-          placeholder="搜索条目…（Ctrl+F）"
+          :placeholder="isNarrowViewport ? '搜索账号、网站或备注…' : '搜索条目…（Ctrl+F）'"
         />
       </div>
 
-      <div class="flex shrink-0 items-center gap-2">
+      <div class="ml-auto flex shrink-0 items-center gap-1.5 md:ml-0 md:gap-2">
         <button
           class="flex h-9 w-9 items-center justify-center rounded-full border border-stone-300 bg-white text-stone-600 transition-colors duration-300 hover:bg-stone-100"
           title="设置"
@@ -443,20 +518,22 @@ async function onSave() {
           </svg>
         </button>
         <button
-          class="rounded-full border border-stone-300 bg-white px-4 py-2 text-sm text-stone-700 transition-colors duration-300 hover:bg-stone-100 disabled:opacity-50"
+          v-if="!isNarrowViewport || hasUnsavedChanges"
+          class="rounded-full border border-stone-300 bg-white px-3 py-1.5 text-xs text-stone-700 transition-colors duration-300 hover:bg-stone-100 disabled:opacity-50 md:px-4 md:py-2 md:text-sm"
           :disabled="busy || bulkInteractionBlocked"
           @click="onSave"
         >
           保存
         </button>
         <button
+          v-if="!isNarrowViewport"
           class="rounded-full bg-stone-800 px-4 py-2 text-sm font-medium text-stone-50 transition-colors duration-300 hover:bg-stone-700"
           :disabled="busy || bulkInteractionBlocked" @click="openCreateDrawer"
         >
           + 新建
         </button>
         <button
-          class="rounded-full border border-stone-300 bg-white px-4 py-2 text-sm text-stone-700 transition-colors duration-300 hover:bg-stone-100"
+          class="rounded-full border border-stone-300 bg-white px-3 py-1.5 text-xs text-stone-700 transition-colors duration-300 hover:bg-stone-100 md:px-4 md:py-2 md:text-sm"
           @click="lock()"
         >
           锁定
@@ -473,8 +550,11 @@ async function onSave() {
       <button class="shrink-0 underline" @click="clearError">知道了</button>
     </div>
 
-    <!-- 三栏 -->
-    <div class="grid min-h-0 flex-1 grid-cols-[200px_1fr_340px]">
+    <!-- 主内容区：桌面三栏 / 手机单栈 -->
+    <div
+      v-if="!isNarrowViewport"
+      class="grid min-h-0 flex-1 grid-cols-[200px_1fr_340px]"
+    >
       <div class="flex min-h-0 min-w-0 flex-col overflow-hidden border-r border-stone-200 bg-white">
         <div role="tablist" aria-label="侧栏视图" class="flex shrink-0 gap-1 px-3 pt-3" @keydown="onSidebarTabKeydown">
           <button
@@ -531,12 +611,84 @@ async function onSave() {
       <EntryDetail class="min-h-0 overflow-hidden border-l border-stone-200 bg-white" />
     </div>
 
+    <!-- 手机端单栈视图 -->
+    <div v-else class="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+      <EntryList
+        v-show="mobilePane === 'list'"
+        class="min-h-0 flex-1 overflow-hidden pb-16"
+        @select="openMobileDetail"
+      />
+      <EntryDetail
+        v-if="mobilePane === 'detail'"
+        :show-back="true"
+        class="min-h-0 flex-1 overflow-hidden bg-white"
+        @back="closeMobileDetail"
+      />
+
+      <!-- 手机列表悬浮新建按钮 -->
+      <button
+        v-if="mobilePane === 'list' && !selectionMode"
+        type="button"
+        class="fixed bottom-16 right-5 z-20 flex h-14 w-14 items-center justify-center rounded-full bg-stone-800 text-2xl font-light text-stone-50 shadow-lg transition-transform active:scale-95 disabled:opacity-50"
+        aria-label="新建条目"
+        :disabled="busy || bulkInteractionBlocked"
+        @click="openCreateDrawer"
+      >
+        +
+      </button>
+
+      <!-- 手机侧滑分组/账号抽屉 -->
+      <div
+        v-if="mobileDrawerOpen"
+        class="fixed inset-0 z-30 flex bg-stone-900/30"
+        @click.self="mobileDrawerOpen = false"
+      >
+        <div class="safe-top safe-bottom flex h-full w-72 max-w-[82vw] flex-col bg-white shadow-xl">
+          <div class="flex items-center justify-between border-b border-stone-200 px-4 py-3">
+            <span class="font-serif text-base font-semibold text-stone-800">导航</span>
+            <button
+              type="button"
+              class="flex h-8 w-8 items-center justify-center rounded-full border border-stone-200 text-stone-600"
+              aria-label="关闭导航"
+              @click="mobileDrawerOpen = false"
+            >
+              ✕
+            </button>
+          </div>
+          <div role="tablist" aria-label="侧栏视图" class="flex shrink-0 gap-1 px-3 pt-3" @keydown="onSidebarTabKeydown">
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="sidebarView === 'groups'"
+              class="flex-1 rounded-full px-2 py-1.5 text-xs font-medium transition-colors"
+              :class="sidebarView === 'groups' ? 'bg-[#8b9d77]/15 text-[#5c4033]' : 'text-stone-500 hover:bg-stone-100'"
+              @click="setSidebarView('groups')"
+            >
+              分组
+            </button>
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="sidebarView === 'usernames'"
+              class="flex-1 rounded-full px-2 py-1.5 text-xs font-medium transition-colors"
+              :class="sidebarView === 'usernames' ? 'bg-[#8b9d77]/15 text-[#5c4033]' : 'text-stone-500 hover:bg-stone-100'"
+              @click="setSidebarView('usernames')"
+            >
+              账号
+            </button>
+          </div>
+          <GroupTree v-if="sidebarView === 'groups'" class="min-h-0 flex-1 overflow-hidden" />
+          <UsernameList v-else class="min-h-0 flex-1 overflow-hidden" />
+        </div>
+      </div>
+    </div>
+
     <!-- 底部状态 -->
     <footer
-      class="flex shrink-0 items-center justify-between gap-3 border-t border-stone-200 bg-white px-4 py-1.5 text-xs text-stone-400"
+      class="safe-bottom flex shrink-0 items-center justify-between gap-2 border-t border-stone-200 bg-white px-3 py-1.5 text-xs text-stone-400 md:gap-3 md:px-4"
     >
-      <span class="min-w-0 flex-1 truncate">{{ hasUnsavedChanges ? "有未保存的修改 · 请保存或另存 KDBX 副本" : status || "本地优先 · 当前库修改已保存" }}</span>
-      <span class="hidden shrink-0 items-center gap-3 md:flex">
+      <span v-if="!isNarrowViewport" class="min-w-0 flex-1 truncate">{{ hasUnsavedChanges ? "有未保存的修改 · 请保存或另存 KDBX 副本" : status || "本地优先 · 当前库修改已保存" }}</span>
+      <span v-if="!isNarrowViewport" class="hidden shrink-0 items-center gap-3 md:flex">
         <span>
           <kbd class="rounded-full border border-stone-200 bg-[#faf6f1] px-1.5 py-0.5">Ctrl+F</kbd>
           搜索

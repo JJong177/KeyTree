@@ -131,11 +131,34 @@ mod platform {
         }
     }
 }
-#[cfg(not(windows))]
+#[cfg(target_os = "android")]
 mod platform {
-    use super::CopyResult; use tauri::AppHandle;
-    pub fn copy(_app: &AppHandle, _text: &str, _delay: Option<u64>) -> Result<CopyResult, String> { Err("CLIPBOARD_UNAVAILABLE".into()) }
-    pub fn clear_owned(_app: &AppHandle) -> Result<bool, String> { Ok(false) }
+    use super::CopyResult;
+    use tauri::AppHandle;
+    use tauri_plugin_keytree_android::KeyTreeAndroidExt;
+
+    pub fn copy(app: &AppHandle, text: &str, delay: Option<u64>) -> Result<CopyResult, String> {
+        let res = app.keytree_android().copy_secret(text, delay)?;
+        Ok(CopyResult {
+            privacy_protected: res.privacy_protected,
+            clear_scheduled: res.clear_scheduled,
+        })
+    }
+
+    pub fn clear_owned(app: &AppHandle) -> Result<bool, String> {
+        app.keytree_android().clear_secret_clipboard()
+    }
+}
+#[cfg(all(not(windows), not(target_os = "android")))]
+mod platform {
+    use super::CopyResult;
+    use tauri::AppHandle;
+    pub fn copy(_app: &AppHandle, _text: &str, _delay: Option<u64>) -> Result<CopyResult, String> {
+        Err("CLIPBOARD_UNAVAILABLE".into())
+    }
+    pub fn clear_owned(_app: &AppHandle) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 #[cfg(windows)]
 pub fn copy(app: &tauri::AppHandle, owner: windows_sys::Win32::Foundation::HWND, text: &str, delay: Option<u64>, generation: u64) -> Result<CopyResult, String> { platform::copy(app, owner, text, delay, generation) }

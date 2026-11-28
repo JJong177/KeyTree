@@ -1,7 +1,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { invoke } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 import { useVault } from "../composables/useVault";
+import { platform } from "../lib/platform";
+import { upsertVault } from "../lib/settings";
 import type { SnapshotInfo } from "../lib/snapshots";
 const emit = defineEmits<{ working: [value: boolean] }>();
 const { unlocked, vaultPath, busy, drawer, listBackupSnapshots, createBackupSnapshot, previewBackupSnapshot, exportBackupSnapshot, snapshotPreview, snapshotError, clearSnapshotPreview, cancelBackupOperations } = useVault();
@@ -38,11 +41,25 @@ function recover() { return run(async ticket => {
   const selected = snapshotPreview.value;
   if (!selected) return;
   const filename = (vaultPath.value.split(/[\\/]/).pop() ?? "vault.kdbx").replace(/\.kdbx$/i, "");
-  const target = await save({ defaultPath: `${filename}-restored-${new Date().toISOString().replace(/[-:T.Z]/g, "").slice(0, 14)}.kdbx`, filters: [{ name: "KeePass 加密库", extensions: ["kdbx"] }] });
-  if (disposed || ticket !== generation || !unlocked.value || snapshotPreview.value !== selected || typeof target !== "string") return;
+  const restoredName = `${filename}-restored-${new Date().toISOString().replace(/[-:T.Z]/g, "").slice(0, 14)}.kdbx`;
+  let target: string | null = null;
+  if (platform.isAndroid) {
+    target = await invoke<string>("mobile_new_vault_path", { name: restoredName });
+  } else {
+    const picked = await save({ defaultPath: restoredName, filters: [{ name: "KeePass 加密库", extensions: ["kdbx"] }] });
+    target = typeof picked === "string" ? picked : null;
+  }
+  if (disposed || ticket !== generation || !unlocked.value || snapshotPreview.value !== selected || !target) return;
   const ok = await exportBackupSnapshot(target);
   if (disposed || ticket !== generation) return;
-  if (ok) { message.value = "已导出恢复副本；当前库未被替换，也不会自动打开或上传。"; clearSnapshotPreview(); await load(ticket); }
+  if (ok) {
+    if (platform.isAndroid) upsertVault(target);
+    message.value = platform.isAndroid
+      ? "已另存为独立恢复副本（可在解锁页「最近」列表打开）；当前库未被替换。"
+      : "已导出恢复副本；当前库未被替换，也不会自动打开或上传。";
+    clearSnapshotPreview();
+    await load(ticket);
+  }
 }); }
 watch([vaultPath, unlocked], () => {
   generation++; working.value = false; items.value = []; loaded.value = false; message.value = ""; clearSnapshotPreview();

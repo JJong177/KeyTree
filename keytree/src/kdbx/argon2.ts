@@ -1,3 +1,5 @@
+import { invoke } from "@tauri-apps/api/core";
+import { hasTauriRuntime } from "../lib/platform";
 import type { Kdbxweb } from "./kdbxweb";
 
 type Argon2Browser = {
@@ -26,50 +28,75 @@ function unwrapArgon2(mod: unknown): Argon2Browser | null {
 }
 
 let installed = false;
+let wasmArgon2Promise: Promise<Argon2Browser> | null = null;
+let nativeArgon2Broken = false;
+
+async function loadWasmArgon2(): Promise<Argon2Browser> {
+  if (!wasmArgon2Promise) {
+    wasmArgon2Promise = import("argon2-browser/dist/argon2-bundled.min.js").then((mod: unknown) => {
+      const argon2 = unwrapArgon2(mod);
+      if (!argon2) throw new Error("argon2 引擎加载异常");
+      return argon2;
+    });
+  }
+  return wasmArgon2Promise;
+}
+
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+}
 
 /**
- * 把 argon2-browser（wasm，KeeWeb 同款实现）接进 kdbxweb。
- * kdbxweb 不内置 Argon2（KDBX4 的默认 KDF），必须经 setArgon2Impl 注入。
- *
- * 为什么不用 hash-wasm：它只实现 Argon2i/Argon2id，而 KDBX 生态三种变体都在用
- * （KeePassXC 默认 id，kdbxweb/pykeepass 默认 d）——只支持 id 会打不开一部分合法库。
- *
- * 为什么用动态 import：argon2-browser 的 UMD 在模块加载时会做 Emscripten/wasm 初始化，
- * 静态 import 一旦在 webview 里失败会把整个 App 拖挂（白屏）。懒加载让首屏不依赖它，
- * 且失败时错误只出现在解锁路径上，可提示。
+ * 注入 Argon2 实现到 kdbxweb：
+ * - 在 Tauri 原生环境（尤其是 Android 手机端），优先走 Rust 原生 argon2_hash 命令，
+ *   避免 WebView 下 WASM 派生 64~256 MiB 内存耗时过长或内存受限；
+ * - 若运行在浏览器预览/测试环境或原生命令不可用，自动回落到 argon2-browser WASM。
  */
 export async function installArgon2(kdbxweb: Kdbxweb): Promise<void> {
   if (installed) return;
 
-  const mod: unknown = await import(
-    "argon2-browser/dist/argon2-bundled.min.js"
-  );
-  const argon2 = unwrapArgon2(mod);
-  if (!argon2) throw new Error("argon2 引擎加载异常");
+  if (!hasTauriRuntime()) {
+    // 非 Tauri 环境提前验证 WASM 可加载
+    await loadWasmArgon2();
+  }
 
   kdbxweb.CryptoEngine.setArgon2Impl(
-    (password, salt, memory, iterations, length, parallelism, type, version) =>
-      argon2
-        .hash({
-          pass: new Uint8Array(password),
-          salt: new Uint8Array(salt),
-          time: iterations,
-          mem: memory,
-          hashLen: length,
-          parallelism,
-          type,
-          version,
-        })
-        .then((res) => {
-          const out =
-            res.hash instanceof Uint8Array
-              ? res.hash
-              : new Uint8Array(res.hash);
-          return out.buffer.slice(
-            out.byteOffset,
-            out.byteOffset + out.byteLength
-          ) as ArrayBuffer;
-        })
+    async (password, salt, memory, iterations, length, parallelism, type, version) => {
+      if (hasTauriRuntime() && !nativeArgon2Broken) {
+        try {
+          const out = await invoke<number[]>("argon2_hash", {
+            password: Array.from(new Uint8Array(password)),
+            salt: Array.from(new Uint8Array(salt)),
+            memory,
+            iterations,
+            length,
+            parallelism,
+            variant: type,
+            version,
+          });
+          return toArrayBuffer(new Uint8Array(out));
+        } catch (err) {
+          // 仅在命令不存在/测试环境未实现时回落 WASM；参数错误直接向上抛出
+          const text = typeof err === "string" ? err : err instanceof Error ? err.message : "";
+          if (text.startsWith("ARGON2_")) throw err;
+          nativeArgon2Broken = true;
+        }
+      }
+
+      const argon2 = await loadWasmArgon2();
+      const res = await argon2.hash({
+        pass: new Uint8Array(password),
+        salt: new Uint8Array(salt),
+        time: iterations,
+        mem: memory,
+        hashLen: length,
+        parallelism,
+        type,
+        version,
+      });
+      const out = res.hash instanceof Uint8Array ? res.hash : new Uint8Array(res.hash);
+      return toArrayBuffer(out);
+    }
   );
   installed = true;
 }

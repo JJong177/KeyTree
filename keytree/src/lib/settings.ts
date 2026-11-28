@@ -3,6 +3,8 @@ import { reactive, watch } from "vue";
 export interface AppSettings {
   /** 空闲多少分钟后自动锁定；0 = 关闭 */
   autoLockMinutes: number;
+  /** 移动端切后台后多少秒自动锁定；0 = 立即锁定，-1 = 关闭（仅跟随空闲） */
+  backgroundLockSeconds: number;
   /** 复制密码后多少秒清空剪贴板；0 = 不清空 */
   clipboardSeconds: number;
   /** 仅返回已解锁主窗口时识别当前剪贴板，默认不读取 */
@@ -93,6 +95,7 @@ function readStored(): string | null {
 
 const defaults: AppSettings = {
   autoLockMinutes: 10,
+  backgroundLockSeconds: 30,
   clipboardSeconds: 30,
   clipboardRecognition: false,
   quickUnlock: false,
@@ -126,6 +129,15 @@ function load(): AppSettings {
         240,
         defaults.autoLockMinutes
       ),
+      backgroundLockSeconds:
+        parsed.backgroundLockSeconds === -1
+          ? -1
+          : clamp(
+              Number(parsed.backgroundLockSeconds),
+              0,
+              3600,
+              defaults.backgroundLockSeconds
+            ),
       clipboardSeconds: clamp(
         Number(parsed.clipboardSeconds),
         0,

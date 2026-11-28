@@ -1551,6 +1551,26 @@ async function exportKdbx(path: string): Promise<boolean> {
   }
 }
 
+/** Android SAF 导出加密 KDBX 副本 */
+async function exportKdbxMobile(fileName = "vault-backup.kdbx"): Promise<"saved" | "cancelled" | "error"> {
+  const current = db.value;
+  if (!current) return "error";
+  try {
+    const saved = await current.save();
+    const res = await invoke<{ cancelled: boolean; displayName?: string | null }>("mobile_export_bytes", {
+      fileName,
+      mimeType: "application/octet-stream",
+      bytes: Array.from(new Uint8Array(saved)),
+    });
+    if (res.cancelled) return "cancelled";
+    status.value = `已导出副本：${res.displayName || fileName}`;
+    return "saved";
+  } catch (e) {
+    error.value = `导出失败：${msg(e)}`;
+    return "error";
+  }
+}
+
 /** 导出 CSV（Chrome/Edge 导入格式）。密码是明文，调用方负责双确认与警告 */
 async function exportCsv(path: string): Promise<boolean> {
   const current = db.value;
@@ -1575,6 +1595,35 @@ async function exportCsv(path: string): Promise<boolean> {
   } catch (e) {
     error.value = `导出失败：${msg(e)}`;
     return false;
+  }
+}
+
+/** Android SAF 导出明文 CSV */
+async function exportCsvMobile(fileName = "passwords.csv"): Promise<"saved" | "cancelled" | "error"> {
+  const current = db.value;
+  if (!current) return "error";
+  try {
+    const rows = entries.value
+      .filter((vm) => !vm.inTrash)
+      .map((vm) => ({
+        title: vm.title,
+        url: vm.url,
+        username: vm.username,
+        password: fieldText(entryRefs.get(vm.uuid)!, "Password"),
+        notes: vm.notes,
+      }));
+    const text = buildChromeCsv(rows);
+    const res = await invoke<{ cancelled: boolean; displayName?: string | null }>("mobile_export_bytes", {
+      fileName,
+      mimeType: "text/csv",
+      bytes: Array.from(new TextEncoder().encode(text)),
+    });
+    if (res.cancelled) return "cancelled";
+    status.value = `已导出 ${rows.length} 条到 CSV（明文，注意保管）`;
+    return "saved";
+  } catch (e) {
+    error.value = `导出失败：${msg(e)}`;
+    return "error";
   }
 }
 
@@ -2566,7 +2615,9 @@ export function useVault() {
     helloUnlock,
     refreshIcon,
     exportKdbx,
+    exportKdbxMobile,
     exportCsv,
+    exportCsvMobile,
     importCsv,
     importPreview,
     importApplied,

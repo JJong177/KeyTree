@@ -19,6 +19,7 @@ import { clearQuickUnlockCache } from "../lib/quick-unlock";
 import AppSelect from "./AppSelect.vue";
 import AboutUpdates from "./AboutUpdates.vue";
 import { useUpdates } from "../lib/updates";
+import { biometricLabel, platform } from "../lib/platform";
 
 const { hasUpdate } = useUpdates();
 
@@ -58,7 +59,9 @@ const {
   applyKeyFile,
   createKeyFile,
   exportKdbx,
+  exportKdbxMobile,
   exportCsv,
+  exportCsvMobile,
   previewCsv,
   importPreview,
   cancelImport,
@@ -119,22 +122,29 @@ onMounted(async () => {
   try {
     const s = await invoke<string>("hello_status");
     helloText.value =
-      s === "available" ? "已就绪（指纹 / 人脸 / PIN）" : "未配置（先在 Windows 设置 PIN 或指纹）";
+      s === "available"
+        ? "已就绪（指纹 / 人脸 / 锁屏验证）"
+        : platform.isAndroid
+          ? "未配置（请先在手机系统设置锁屏密码或指纹）"
+          : "未配置（先在 Windows 设置 PIN 或指纹）";
   } catch {
     helloText.value = "不可用";
   }
-  // 以系统实际注册状态为准（用户可能在系统设置里改过）
-  try {
-    settings.launchAtLogin = await autostartEnabled();
-  } catch {
-    /* 插件不可用时保持本地值 */
+  if (!platform.isMobile) {
+    // 以系统实际注册状态为准（用户可能在系统设置里改过）
+    try {
+      settings.launchAtLogin = await autostartEnabled();
+    } catch {
+      /* 插件不可用时保持本地值 */
+    }
   }
 });
 
-// 开机自启：勾选变化即调系统注册/注销
+// 开机自启：勾选变化即调系统注册/注销（仅桌面端）
 watch(
   () => settings.launchAtLogin,
   async (on) => {
+    if (platform.isMobile) return;
     try {
       if (on) await autostartEnable();
       else await autostartDisable();
@@ -179,6 +189,16 @@ const importing = ref(false);
 function doExportKdbx() { return runAction(doExportKdbxAction); }
 async function doExportKdbxAction() {
   message.value = "";
+  if (platform.isAndroid) {
+    const res = await exportKdbxMobile("vault-backup.kdbx");
+    if (res === "saved") {
+      say("已导出完整加密 KDBX 副本", "ok");
+      toast("KDBX 副本已导出");
+    } else if (res === "error") {
+      say(error.value || "导出失败", "err");
+    }
+    return;
+  }
   const target = await save({
     defaultPath: "vault-backup.kdbx",
     filters: [{ name: "KeePass 数据库", extensions: ["kdbx"] }],
@@ -203,6 +223,16 @@ async function doExportCsvAction() {
     return;
   }
   confirmCsvExport.value = false;
+  if (platform.isAndroid) {
+    const res = await exportCsvMobile("passwords.csv");
+    if (res === "saved") {
+      say("已导出 CSV。文件是明文密码，迁移完成后请立即删除！", "ok");
+      toast("CSV 已导出");
+    } else if (res === "error") {
+      say(error.value || "导出失败", "err");
+    }
+    return;
+  }
   const target = await save({
     defaultPath: "passwords.csv",
     filters: [{ name: "CSV", extensions: ["csv"] }],
@@ -268,18 +298,29 @@ function pickKeyFile() { return runAction(pickKeyFileAction); }
 async function pickKeyFileAction() {
   message.value = "";
   try {
-    const picked = await open({ multiple: false });
-    if (typeof picked !== "string") return;
-    const bytes = await invoke<number[]>("read_vault", { path: picked });
-    const ok = await applyKeyFile(new Uint8Array(bytes));
+    let bytes: Uint8Array;
+    let displayName = "";
+    if (platform.isAndroid) {
+      const res = await invoke<{ cancelled: boolean; name?: string | null; bytes?: number[] | null }>("mobile_pick_keyfile");
+      if (res.cancelled || !res.bytes) return;
+      bytes = new Uint8Array(res.bytes);
+      displayName = res.name || "密钥文件";
+    } else {
+      const picked = await open({ multiple: false });
+      if (typeof picked !== "string") return;
+      const raw = await invoke<number[]>("read_vault", { path: picked });
+      bytes = new Uint8Array(raw);
+      displayName = picked.split(/[\\/]/).pop() ?? picked;
+    }
+    const ok = await applyKeyFile(bytes);
     if (ok) {
-      keyFileName.value = picked.split(/[\\/]/).pop() ?? picked;
+      keyFileName.value = displayName;
       say("已启用密钥文件，务必把它备份到安全的地方", "ok");
     } else {
       say(error.value || "启用失败", "err");
     }
   } catch (e) {
-    say(`读取密钥文件失败：${(e as Error).message}`, "err");
+    say(`读取密钥文件失败：${typeof e === "string" ? e : (e as Error).message}`, "err");
   }
 }
 
@@ -326,6 +367,14 @@ const autoLockOptions = [
   { value: 60, label: "1 小时" },
 ];
 
+const backgroundLockOptions = [
+  { value: 0, label: "立即锁定" },
+  { value: 30, label: "30 秒后" },
+  { value: 60, label: "1 分钟后" },
+  { value: 300, label: "5 分钟后" },
+  { value: -1, label: "关闭（仅跟随空闲）" },
+];
+
 const clipboardOptions = [
   { value: 0, label: "不清空" },
   { value: 15, label: "15 秒" },
@@ -336,7 +385,7 @@ const clipboardOptions = [
 </script>
 
 <template>
-  <div ref="dialogRoot" :inert="drawer.open" role="dialog" aria-modal="true" aria-label="设置" tabindex="-1" :aria-busy="working || busy || webdavWorking || backupWorking" class="fixed inset-0 z-40 flex items-center justify-center bg-stone-800/20 p-4">
+  <div ref="dialogRoot" :inert="drawer.open" role="dialog" aria-modal="true" aria-label="设置" tabindex="-1" :aria-busy="working || busy || webdavWorking || backupWorking" class="fixed inset-0 z-40 flex items-center justify-center bg-stone-800/20 p-0 md:p-4">
     <div v-if="confirmDiscard" data-dialog-confirmation class="absolute inset-0 z-10 flex items-center justify-center bg-stone-800/30 p-6">
       <div class="rounded-2xl bg-[#faf6f1] p-6 text-sm" role="alert">
         <p>有尚未保存的修改，要放弃吗？</p>
@@ -347,9 +396,9 @@ const clipboardOptions = [
       </div>
     </div>
     <div
-      class="flex max-h-full min-h-0 w-full max-w-xl flex-col overflow-hidden rounded-[2rem] border border-stone-200 bg-[#faf6f1]"
+      class="safe-top safe-bottom flex h-full max-h-full min-h-0 w-full max-w-xl flex-col overflow-hidden rounded-none border-0 border-stone-200 bg-[#faf6f1] md:h-auto md:rounded-[2rem] md:border"
     >
-      <div class="flex shrink-0 items-center justify-between border-b border-stone-200 px-6 py-4">
+      <div class="flex shrink-0 items-center justify-between border-b border-stone-200 px-4 py-3.5 md:px-6 md:py-4">
         <h3 class="font-serif text-xl font-semibold text-stone-800">设置</h3>
         <button
           class="flex h-9 w-9 items-center justify-center rounded-full border border-stone-300 bg-white text-stone-700 transition-colors duration-300 hover:bg-stone-100"
@@ -360,11 +409,11 @@ const clipboardOptions = [
       </div>
 
       <!-- tab -->
-      <div :inert="confirmDiscard" class="flex shrink-0 flex-wrap gap-1 border-b border-stone-200 px-6 py-3">
+      <div :inert="confirmDiscard" class="flex shrink-0 flex-nowrap gap-1 overflow-x-auto border-b border-stone-200 px-4 py-2.5 md:flex-wrap md:px-6 md:py-3">
         <button
           v-for="item in tabs"
           :key="item.key"
-          class="inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-sm transition-colors duration-300"
+          class="inline-flex shrink-0 items-center gap-1.5 rounded-full px-3.5 py-1.5 text-sm transition-colors duration-300 md:px-4"
           :class="
             tab === item.key
               ? 'bg-stone-800 text-stone-50'
@@ -472,6 +521,7 @@ const clipboardOptions = [
                 选择密钥文件
               </button>
               <button
+                v-if="!platform.isAndroid"
                 class="rounded-full border border-stone-300 bg-[#d4a373] px-4 py-2 text-xs font-medium text-stone-800 transition-colors duration-300 hover:bg-[#d4a373]/80"
                 @click="generateKeyFile"
               >
@@ -497,7 +547,7 @@ const clipboardOptions = [
 
           <section class="border-t border-stone-200 pt-5">
             <h4 class="mb-2 font-serif text-sm font-semibold text-stone-800">
-              Windows Hello 快速解锁
+              {{ biometricLabel }}快速解锁
             </h4>
             <p class="mb-2 text-xs text-stone-500">
               设备状态：<span class="text-[#5c4033]">{{ helloText }}</span>
@@ -510,13 +560,14 @@ const clipboardOptions = [
                 class="mt-0.5 h-4 w-4"
               />
               <span>
-                启用指纹 / 人脸 / PIN 解锁
+                启用指纹 / 人脸 / 锁屏验证解锁
                 <span class="block text-xs leading-5 text-stone-400">在本机加密缓存解锁凭据。</span>
               </span>
             </label>
             <details class="mt-2 text-xs text-stone-500">
               <summary class="cursor-pointer">安全说明</summary>
-              <p class="mt-2 leading-5">凭据由当前 Windows 账户加密保存，经 Hello 验证后读取；不属于硬件密钥绑定，无法抵御同账户恶意程序。正常退出时清理缓存，异常退出不保证。</p>
+              <p v-if="platform.isAndroid" class="mt-2 leading-5">凭据经 Android Keystore（AES-256-GCM）加密存储于应用私有目录，需通过系统生物识别或锁屏验证后读取；高安全模式或手动清除会同时删除密文与密钥。</p>
+              <p v-else class="mt-2 leading-5">凭据由当前 Windows 账户加密保存，经 Hello 验证后读取；不属于硬件密钥绑定，无法抵御同账户恶意程序。正常退出时清理缓存，异常退出不保证。</p>
             </details>
             <button
               class="mt-3 rounded-full border px-4 py-2 text-xs transition-colors duration-300"
@@ -546,8 +597,8 @@ const clipboardOptions = [
 
         <!-- 便利 -->
         <div v-if="tab === 'convenience'" class="space-y-5">
-          <ShortcutSettings />
-          <div class="border-b border-stone-200 pb-5">
+          <ShortcutSettings v-if="!platform.isMobile" />
+          <div v-if="!platform.isMobile" class="border-b border-stone-200 pb-5">
             <label class="mb-1 flex items-center gap-2 text-sm font-medium text-stone-700" title="登录后后台运行，密码库保持锁定">
               <input
                 v-model="settings.launchAtLogin"
@@ -565,10 +616,10 @@ const clipboardOptions = [
                 :disabled="settings.highSecurityMode || !settings.quickUnlock"
                 class="h-4 w-4"
               />
-              启动时用 Windows Hello 解锁
+              启动时用{{ biometricLabel }}解锁
             </label>
           </div>
-          <div class="border-b border-stone-200 pb-5">
+          <div v-if="!platform.isMobile" class="border-b border-stone-200 pb-5">
             <label class="mb-1 flex items-center gap-2 text-sm font-medium text-stone-700">
               <input v-model="settings.clipboardRecognition" type="checkbox" class="h-4 w-4" :disabled="working || busy || webdavWorking || backupWorking" />
               识别剪贴板账号
@@ -581,6 +632,11 @@ const clipboardOptions = [
               <p class="mt-2 leading-5">仅在主窗口已解锁且未编辑时读取；不后台监听、不上传、不记录原文。打开设置时不读取。</p>
             </details>
           </div>
+          <div v-if="platform.isMobile">
+            <label for="bg-lock-seconds" class="mb-1 block text-sm font-medium text-stone-700">切后台自动锁定</label>
+            <AppSelect id="bg-lock-seconds" v-model="settings.backgroundLockSeconds" :options="backgroundLockOptions" :disabled="working || busy || webdavWorking || backupWorking" class="w-full" />
+            <p class="mt-1 text-xs text-stone-400">切到其他应用或锁屏时先保存改动，超时后自动锁库。</p>
+          </div>
           <div>
             <label for="auto-lock-minutes" class="mb-1 block text-sm font-medium text-stone-700">空闲自动锁定</label>
             <AppSelect id="auto-lock-minutes" v-model="settings.autoLockMinutes" :options="autoLockOptions" :disabled="working || busy || webdavWorking || backupWorking" class="w-full" />
@@ -591,11 +647,15 @@ const clipboardOptions = [
               复制后清空剪贴板
             </label>
             <AppSelect id="clipboard-seconds" v-model="settings.clipboardSeconds" :options="clipboardOptions" :disabled="working || busy || webdavWorking || backupWorking" class="w-full" />
+            <p v-if="platform.isAndroid" class="mt-1 text-xs text-stone-400">Android 13+ 已启用敏感剪贴板遮罩；后台定时清空受系统后台策略影响。</p>
           </div>
         </div>
 
         <!-- 数据 -->
         <div v-else-if="tab === 'data'" class="space-y-6">
+          <div v-if="platform.isAndroid" class="rounded-[1rem] border border-[#d4a373]/40 bg-[#d4a373]/10 px-4 py-3 text-xs leading-relaxed text-[#5c4033]">
+            手机端密码库存放在应用私有目录，卸载应用会清除本地数据。建议配置 WebDAV 同步，或定期导出加密 KDBX 副本。
+          </div>
           <section>
             <h4 class="mb-2 font-serif text-sm font-semibold text-stone-800">自动备份</h4>
             <p class="mb-2 text-xs text-stone-500">
@@ -642,7 +702,7 @@ const clipboardOptions = [
             </p>
           </section>
 
-          <section class="border-t border-stone-200 pt-5">
+          <section v-if="!platform.isAndroid" class="border-t border-stone-200 pt-5">
             <h4 class="mb-2 font-serif text-sm font-semibold text-stone-800">导入</h4>
             <p class="mb-3 text-xs text-stone-500">
               预览后导入，不覆盖已有条目。

@@ -12,9 +12,12 @@ import MainView from "./components/MainView.vue";
 import ToastHost from "./components/ToastHost.vue";
 import { installQuickUnlockPolicy } from "./lib/quick-unlock";
 import { useUpdates } from "./lib/updates";
+import { initPlatform, installViewportObserver, platform } from "./lib/platform";
 
 const { unlocked, flushSave, syncExternalChanges } = useVault();
 
+void initPlatform();
+installViewportObserver();
 installQuickUnlockPolicy();
 useAutoLock();
 useClipboardStatus();
@@ -22,10 +25,11 @@ useSystemGuard();
 useVaultSync();
 usePanelHost();
 
-// 托盘图标如实反映库状态：锁定 / 已解锁两枚，形状和颜色都不同
+// 托盘图标如实反映库状态：锁定 / 已解锁两枚，形状和颜色都不同（仅桌面端）
 watch(
   unlocked,
   (value) => {
+    if (platform.isMobile) return;
     void invoke("set_tray_state", { unlocked: value }).catch(() => {
       // 非 Windows 或托盘不可用：不影响主流程
     });

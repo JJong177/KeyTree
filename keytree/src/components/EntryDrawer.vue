@@ -9,6 +9,7 @@ import { canFetchSiteTitle, fetchSiteTitle, websiteHost } from "../lib/site-titl
 import { parseTotpInput } from "../lib/totp";
 import { validateCustomFields, validateSequence } from "../lib/entry-fields";
 import { findSimilarEntries } from "../lib/entry-identity";
+import { platform } from "../lib/platform";
 import AppSelect from "./AppSelect.vue";
 import CredentialPicker from "./CredentialPicker.vue";
 import UsernameAutocomplete from "./UsernameAutocomplete.vue";
@@ -411,13 +412,13 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="fixed inset-0 z-40 flex justify-end bg-stone-800/20 p-4 md:p-8">
+  <div class="fixed inset-0 z-40 flex justify-end bg-stone-800/20 p-0 md:p-8">
     <div
       ref="dialogRoot" role="dialog" aria-modal="true" aria-labelledby="entry-drawer-title" tabindex="-1" :aria-busy="submitting"
-      class="drawer flex h-full w-full max-w-2xl flex-col overflow-hidden rounded-[2rem] border border-stone-200 bg-[#faf6f1]"
+      class="drawer safe-top safe-bottom flex h-full w-full max-w-2xl flex-col overflow-hidden rounded-none border-0 border-stone-200 bg-[#faf6f1] md:rounded-[2rem] md:border"
     >
       <!-- 标题区 -->
-      <div class="flex items-center justify-between border-b border-stone-200 px-6 py-4">
+      <div class="flex items-center justify-between border-b border-stone-200 px-4 py-3.5 md:px-6 md:py-4">
         <h3 id="entry-drawer-title" class="font-serif text-xl font-semibold text-stone-800">
           {{ isEdit ? "编辑条目" : "新建条目" }}
         </h3>
@@ -626,7 +627,7 @@ onBeforeUnmount(() => {
             高级
           </summary>
           <div class="mt-3 space-y-3">
-            <div>
+            <div v-if="!platform.isMobile">
               <label class="mb-1 block text-xs text-stone-500" for="autotype-sequence" title="支持 {USERNAME}、{PASSWORD}、{TAB}、{ENTER}、{DELAY n}；延迟不超过 5000 毫秒">自动输入序列</label>
               <input id="autotype-sequence" v-model="form.autoTypeSequence" class="w-full rounded-full border border-stone-200 bg-white px-4 py-2 font-mono text-xs" placeholder="{USERNAME}{TAB}{PASSWORD}{ENTER}" />
             </div>

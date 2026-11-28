@@ -181,9 +181,16 @@ where
 
 static RUNTIME: OnceLock<Mutex<RuntimeState>> = OnceLock::new();
 static PROFILE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
+#[cfg(target_os = "android")]
+const ANDROID_WEBDAV_KEYSTORE_ALIAS: &str = "keytree_webdav_storage_v1";
 #[cfg(test)]
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
+
+pub fn init_app_handle(app: tauri::AppHandle) {
+    let _ = APP_HANDLE.set(app);
+}
 
 fn runtime() -> &'static Mutex<RuntimeState> {
     RUNTIME.get_or_init(|| Mutex::new(RuntimeState::default()))
@@ -243,35 +250,18 @@ fn invalidate(key: &str) -> Result<u64, String> {
 }
 
 fn make_token() -> Result<String, String> {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Security::Cryptography::{
-            BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-        };
-        let mut bytes = [0u8; 32];
-        let result = unsafe {
-            BCryptGenRandom(
-                std::ptr::null_mut(),
-                bytes.as_mut_ptr(),
-                bytes.len() as u32,
-                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-            )
-        };
-        if result < 0 {
-            return Err(WD_BUSY.to_string());
-        }
-        Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
-    }
-    #[cfg(all(not(windows), test))]
+    #[cfg(test)]
     {
         Ok(format!(
             "synthetic-{}",
             NEXT_TOKEN.fetch_add(1, Ordering::Relaxed)
         ))
     }
-    #[cfg(all(not(windows), not(test)))]
+    #[cfg(not(test))]
     {
-        Err(WD_UNSUPPORTED.to_string())
+        let mut bytes = [0u8; 32];
+        getrandom::getrandom(&mut bytes).map_err(|_| WD_BUSY.to_string())?;
+        Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
     }
 }
 
@@ -325,11 +315,19 @@ fn protect_profile(bytes: &[u8]) -> Result<Vec<u8>, String> {
     {
         crate::dpapi::protect(bytes).map_err(|_| WD_CONFIG_IO.to_string())
     }
-    #[cfg(all(not(windows), test))]
+    #[cfg(target_os = "android")]
+    {
+        use tauri_plugin_keytree_android::KeyTreeAndroidExt;
+        let app = APP_HANDLE.get().ok_or_else(|| WD_CONFIG_IO.to_string())?;
+        app.keytree_android()
+            .keystore_encrypt(ANDROID_WEBDAV_KEYSTORE_ALIAS, bytes)
+            .map_err(|_| WD_CONFIG_IO.to_string())
+    }
+    #[cfg(all(not(windows), not(target_os = "android"), test))]
     {
         Ok(bytes.iter().map(|b| b ^ 0xA7).collect())
     }
-    #[cfg(all(not(windows), not(test)))]
+    #[cfg(all(not(windows), not(target_os = "android"), not(test)))]
     {
         let _ = bytes;
         Err(WD_UNSUPPORTED.to_string())
@@ -341,11 +339,19 @@ fn unprotect_profile(bytes: &[u8]) -> Result<Vec<u8>, String> {
     {
         crate::dpapi::unprotect(bytes).map_err(|_| WD_CONFIG_IO.to_string())
     }
-    #[cfg(all(not(windows), test))]
+    #[cfg(target_os = "android")]
+    {
+        use tauri_plugin_keytree_android::KeyTreeAndroidExt;
+        let app = APP_HANDLE.get().ok_or_else(|| WD_CONFIG_IO.to_string())?;
+        app.keytree_android()
+            .keystore_decrypt(ANDROID_WEBDAV_KEYSTORE_ALIAS, bytes)
+            .map_err(|_| WD_CONFIG_IO.to_string())
+    }
+    #[cfg(all(not(windows), not(target_os = "android"), test))]
     {
         Ok(bytes.iter().map(|b| b ^ 0xA7).collect())
     }
-    #[cfg(all(not(windows), not(test)))]
+    #[cfg(all(not(windows), not(target_os = "android"), not(test)))]
     {
         let _ = bytes;
         Err(WD_UNSUPPORTED.to_string())
@@ -1216,6 +1222,100 @@ pub async fn webdav_commit_sync(
         uploaded_stat,
         synced_at,
         metadata_saved,
+    })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullNewResult {
+    path: String,
+    name: String,
+    etag_status: EtagStatus,
+}
+
+#[tauri::command]
+pub async fn webdav_pull_new_vault(
+    window: WebviewWindow,
+    app: tauri::AppHandle,
+    url: String,
+    username: String,
+    password: String,
+    vault_name: Option<String>,
+) -> Result<PullNewResult, String> {
+    require_main(&window)?;
+    let parsed_url = validate_url(&url, false)?;
+    validate_username(&username)?;
+    validate_password(&password)?;
+
+    let client = make_client(false)?;
+    let net_config = NetworkConfig {
+        url: url.clone(),
+        username: username.clone(),
+        password: password.clone(),
+        revision: 1,
+    };
+    let remote = fetch_remote(&client, &net_config, false, None)
+        .await?
+        .ok_or_else(|| WD_REMOTE_MISSING.to_string())?;
+
+    let fallback_name = parsed_url
+        .path_segments()
+        .and_then(|mut s| s.next_back())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("vault.kdbx");
+    let desired_name = vault_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_name);
+
+    let dir = crate::mobile_vaults::vaults_dir(&app).map_err(|_| WD_LOCAL_IO.to_string())?;
+    let dest = crate::mobile_vaults::allocate_unique_vault_path(&dir, desired_name);
+    let tmp = dest.with_extension(format!(
+        "pull-tmp-{}-{}",
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let dest_for_write = dest.clone();
+    let tmp_for_write = tmp.clone();
+    let bytes = remote.bytes;
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        crate::write_file_synced(&tmp_for_write, &bytes).map_err(|_| {
+            let _ = fs::remove_file(&tmp_for_write);
+            WD_LOCAL_IO.to_string()
+        })?;
+        fs::rename(&tmp_for_write, &dest_for_write).map_err(|_| {
+            let _ = fs::remove_file(&tmp_for_write);
+            WD_LOCAL_IO.to_string()
+        })?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| WD_LOCAL_IO.to_string())??;
+
+    let dest_str = dest.to_string_lossy().into_owned();
+    let canonical = canonical_vault_path(&dest_str)?;
+    let prof_path = profile_path(&app)?;
+    let save_result = tauri::async_runtime::spawn_blocking(move || {
+        save_config(&prof_path, &canonical, &url, &username, Some(password))
+    })
+    .await
+    .map_err(|_| WD_CONFIG_IO.to_string())?;
+
+    if let Err(err) = save_result {
+        let _ = fs::remove_file(&dest);
+        return Err(err);
+    }
+
+    let name = dest
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("我的密码库")
+        .to_string();
+    Ok(PullNewResult {
+        path: dest_str,
+        name,
+        etag_status: remote.etag_status,
     })
 }
 

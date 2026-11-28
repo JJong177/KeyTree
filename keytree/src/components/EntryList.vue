@@ -9,6 +9,9 @@ import EmptyState from "./EmptyState.vue";
 import MatchText from "./MatchText.vue";
 import MatchContext from "./MatchContext.vue";
 import AppSelect from "./AppSelect.vue";
+
+const emit = defineEmits<{ select: [uuid: string] }>();
+
 const sortOptions = [
   { value: "recent", label: "最近修改" },
   { value: "used", label: "最近使用" },
@@ -165,7 +168,7 @@ function onEmptyTrash() {
               ? 'border-2 border-[#8b9d77] bg-[#faf6f1]'
               : 'border border-stone-200 bg-white hover:border-stone-300'
           "
-          @click="selectEntry(e.uuid)"
+          @click="selectEntry(e.uuid); emit('select', e.uuid)"
         >
           <EntryAvatar :title="e.title" :icon="e.icon" />
             <span class="min-w-0 flex-1">

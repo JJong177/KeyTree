@@ -1,11 +1,19 @@
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+#[cfg(desktop)]
+use serde::Deserialize;
+#[cfg(desktop)]
 use std::path::PathBuf;
+#[cfg(desktop)]
 use std::str::FromStr;
+#[cfg(desktop)]
 use std::sync::Mutex;
 use tauri::{State, WebviewWindow};
+#[cfg(desktop)]
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 
+#[cfg(desktop)]
 const DEFAULT_SHORTCUT: &str = "Alt+Space";
+#[cfg(desktop)]
 const FALLBACK_SHORTCUT: &str = "Ctrl+Alt+Space";
 
 #[derive(Clone, Debug, Serialize)]
@@ -16,17 +24,64 @@ pub struct ShortcutStatus {
     pub error: Option<String>,
 }
 
+#[cfg(mobile)]
+pub struct ShortcutManager;
+
+#[cfg(mobile)]
+impl ShortcutManager {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+pub fn shortcut_status(
+    window: WebviewWindow,
+    _manager: State<'_, ShortcutManager>,
+) -> Result<ShortcutStatus, String> {
+    if window.label() != "main" {
+        return Err("仅主窗口可调用".to_string());
+    }
+    Ok(ShortcutStatus {
+        requested: String::new(),
+        active: None,
+        error: Some("移动端不支持全局快捷键".to_string()),
+    })
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+pub fn shortcut_set(
+    window: WebviewWindow,
+    _app: tauri::AppHandle,
+    _manager: State<'_, ShortcutManager>,
+    _shortcut: String,
+) -> Result<ShortcutStatus, String> {
+    if window.label() != "main" {
+        return Err("仅主窗口可调用".to_string());
+    }
+    Ok(ShortcutStatus {
+        requested: String::new(),
+        active: None,
+        error: Some("移动端不支持全局快捷键".to_string()),
+    })
+}
+
+#[cfg(desktop)]
 #[derive(Deserialize, Serialize)]
 struct ShortcutConfig {
     shortcut: String,
 }
 
+#[cfg(desktop)]
 #[derive(Clone)]
 struct Binding {
     shortcut: Shortcut,
     display: String,
 }
 
+#[cfg(desktop)]
 #[derive(Default)]
 struct Runtime {
     requested: String,
@@ -34,11 +89,13 @@ struct Runtime {
     error: Option<String>,
 }
 
+#[cfg(desktop)]
 pub struct ShortcutManager {
     runtime: Mutex<Runtime>,
     config_path: Mutex<Option<PathBuf>>,
 }
 
+#[cfg(desktop)]
 impl ShortcutManager {
     pub fn new() -> Self {
         Self {
@@ -164,6 +221,7 @@ impl ShortcutManager {
     }
 }
 
+#[cfg(desktop)]
 fn status_for(runtime: &Runtime) -> ShortcutStatus {
     ShortcutStatus {
         requested: runtime.requested.clone(),
@@ -172,6 +230,7 @@ fn status_for(runtime: &Runtime) -> ShortcutStatus {
     }
 }
 
+#[cfg(desktop)]
 fn parse_shortcut(input: &str) -> Result<Binding, ()> {
     if input.trim().len() > 64 || input.split('+').count() < 2 {
         return Err(());
@@ -184,6 +243,7 @@ fn parse_shortcut(input: &str) -> Result<Binding, ()> {
     Ok(Binding { shortcut, display })
 }
 
+#[cfg(desktop)]
 fn load_config(path: &std::path::Path) -> Result<Option<String>, ()> {
     match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice::<ShortcutConfig>(&bytes)
@@ -194,6 +254,7 @@ fn load_config(path: &std::path::Path) -> Result<Option<String>, ()> {
     }
 }
 
+#[cfg(desktop)]
 fn persist_config(path: &std::path::Path, shortcut: &str) -> Result<(), ()> {
     let parent = path.parent().ok_or(())?;
     std::fs::create_dir_all(parent).map_err(|_| ())?;
@@ -221,6 +282,7 @@ fn persist_config(path: &std::path::Path, shortcut: &str) -> Result<(), ()> {
     Ok(())
 }
 
+#[cfg(desktop)]
 fn initialize_default<F>(runtime: &mut Runtime, register: &mut F, config_error: Option<&str>)
 where
     F: FnMut(&Shortcut) -> Result<(), ()>,
@@ -252,6 +314,7 @@ where
     });
 }
 
+#[cfg(desktop)]
 fn ensure_main(window: &WebviewWindow) -> Result<(), String> {
     if window.label() == "main" {
         Ok(())
@@ -260,6 +323,7 @@ fn ensure_main(window: &WebviewWindow) -> Result<(), String> {
     }
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub fn shortcut_status(
     window: WebviewWindow,
@@ -269,6 +333,7 @@ pub fn shortcut_status(
     Ok(manager.status())
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub fn shortcut_set(
     window: WebviewWindow,
@@ -293,7 +358,7 @@ pub fn shortcut_set(
     ))
 }
 
-#[cfg(test)]
+#[cfg(all(test, desktop))]
 mod tests {
     use super::{parse_shortcut, persist_config, ShortcutManager};
     use std::cell::RefCell;

@@ -1,0 +1,151 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Android ABI target"
+        type: choice
+        default: aarch64
+        options:
+          - aarch64
+          - universal
+  push:
+    branches:
+      - "feat/android-*"
+    tags:
+      - "android-v*"
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  android-apk:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: keytree
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: keytree/package-lock.json
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK and Build-Tools
+        shell: bash
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Setup Rust stable with Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+
+      - name: Cache Rust cargo artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: keytree/src-tauri -> target
+
+      - name: Install frontend dependencies & run verification
+        run: |
+          npm ci
+          npm run build
+          npm test
+
+      - name: Initialize Tauri Android project
+        run: npx tauri android init --ci
+
+      - name: Build Android APK
+        shell: bash
+        run: |
+          TARGET="${{ inputs.target || 'aarch64' }}"
+          if [ "$TARGET" = "universal" ]; then
+            npx tauri android build --apk
+          else
+            npx tauri android build --apk --target aarch64
+          fi
+
+      - name: Sign APK (Release keystore if configured, otherwise temporary installable keystore)
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-apk
+          APK_IN=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | head -n 1)
+          if [ -z "$APK_IN" ]; then
+            echo "No APK output found!" >&2
+            exit 1
+          fi
+          echo "Found built APK: $APK_IN"
+
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/36.0.0"
+          ALIGNED="release-apk/keytree-aligned.apk"
+          OUT_APK="release-apk/KeyTree-Android.apk"
+
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$APK_IN" "$ALIGNED"
+
+          if [ -n "${KEYSTORE_B64:-}" ] && [ -n "${KEYSTORE_PASS:-}" ] && [ -n "${KEY_ALIAS:-}" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > /tmp/release.jks
+            SIGN_KEY_PASS="${KEY_PASS:-$KEYSTORE_PASS}"
+            "$BUILD_TOOLS/apksigner" sign \
+              --ks /tmp/release.jks \
+              --ks-pass "pass:$KEYSTORE_PASS" \
+              --ks-key-alias "$KEY_ALIAS" \
+              --key-pass "pass:$SIGN_KEY_PASS" \
+              --out "$OUT_APK" \
+              "$ALIGNED"
+            rm -f /tmp/release.jks
+            echo "Signed with repository release keystore."
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 secret not configured. Signing with a temporary keystore; subsequent builds will require uninstalling before reinstalling."
+            keytool -genkeypair -v \
+              -keystore /tmp/temp-debug.jks \
+              -storepass keytree-temp \
+              -alias keytree \
+              -keypass keytree-temp \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 365 \
+              -dname "CN=KeyTree Temporary, O=KeyTree"
+            "$BUILD_TOOLS/apksigner" sign \
+              --ks /tmp/temp-debug.jks \
+              --ks-pass pass:keytree-temp \
+              --ks-key-alias keytree \
+              --key-pass pass:keytree-temp \
+              --out "$OUT_APK" \
+              "$ALIGNED"
+            rm -f /tmp/temp-debug.jks
+          fi
+
+          "$BUILD_TOOLS/apksigner" verify --verbose "$OUT_APK"
+          rm -f "$ALIGNED"
+          ls -lh "$OUT_APK"
+
+      - name: Upload KeyTree Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: KeyTree-Android-APK
+          path: keytree/release-apk/KeyTree-Android.apk
+          retention-days: 30

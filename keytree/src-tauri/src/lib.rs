@@ -1,18 +1,29 @@
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+#[cfg(windows)]
 use enigo::{Direction, Enigo, Key, Keyboard, Settings as EnigoSettings};
-use tauri::{Emitter, Manager};
+#[cfg(desktop)]
+use tauri::Emitter;
+use tauri::Manager;
+#[cfg(desktop)]
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+#[cfg(target_os = "android")]
+use tauri_plugin_keytree_android::KeyTreeAndroidExt;
 
-mod clipboard_capture;
+mod argon2_native;
 mod audit;
+mod clipboard_capture;
 mod diagnostics;
-mod secure_clipboard;
+mod mobile_vaults;
 mod public_header;
+mod secure_clipboard;
 mod shortcuts;
 mod snapshots;
 mod webdav;
+
+#[cfg(target_os = "android")]
+const ANDROID_QUICK_UNLOCK_ALIAS: &str = "keytree_quick_unlock_v1";
 
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::HWND;
@@ -615,7 +626,7 @@ fn save_conflict_copy(path: String) -> Result<String, String> {
 /// 所以把能起副作用的字符（引号、&、|、<、>、^、换行）和空格一律挡掉，
 /// 避免用户库里的恶意 URL 变成命令执行。
 #[tauri::command]
-fn open_url(url: String) -> Result<(), String> {
+fn open_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("只允许打开 http/https 链接".into());
     }
@@ -632,13 +643,19 @@ fn open_url(url: String) -> Result<(), String> {
 
     #[cfg(windows)]
     {
+        let _ = app;
         std::process::Command::new("cmd")
             .args(["/C", "start", "", &url])
             .spawn()
             .map_err(|e| format!("打开链接失败：{e}"))?;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "android")]
     {
+        app.keytree_android().open_url(&url)?;
+    }
+    #[cfg(all(not(windows), not(target_os = "android")))]
+    {
+        let _ = app;
         std::process::Command::new("xdg-open")
             .arg(&url)
             .spawn()
@@ -648,31 +665,58 @@ fn open_url(url: String) -> Result<(), String> {
     Ok(())
 }
 
-/// Windows Hello 是否可用（指纹 / 人脸 / PIN 至少配了一种）
+/// 生物识别 / Windows Hello 是否可用（指纹 / 人脸 / PIN 至少配了一种）
 #[tauri::command]
-fn hello_status() -> String {
+fn hello_status(app: tauri::AppHandle) -> String {
     #[cfg(windows)]
-    return with_winrt(hello::availability).to_string();
-    #[cfg(not(windows))]
-    "unavailable".to_string()
+    {
+        let _ = app;
+        return with_winrt(hello::availability).to_string();
+    }
+    #[cfg(target_os = "android")]
+    {
+        return app.keytree_android().biometric_status();
+    }
+    #[cfg(all(not(windows), not(target_os = "android")))]
+    {
+        let _ = app;
+        "unavailable".to_string()
+    }
 }
 
-/// Store DPAPI-protected quick-unlock credentials, bound to the current vault.
+/// Store platform-protected quick-unlock credentials, bound to the current vault.
 #[tauri::command]
 fn quick_unlock_save(window: tauri::WebviewWindow, app: tauri::AppHandle, vault_path: String, secret: Vec<u8>) -> Result<(), String> {
     require_main_window(&window)?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "android"))]
     {
+        #[cfg(windows)]
         let encrypted = dpapi::protect(&secret)?;
+        #[cfg(target_os = "android")]
+        let encrypted = app
+            .keytree_android()
+            .keystore_encrypt(ANDROID_QUICK_UNLOCK_ALIAS, &secret)?;
+
         let path = quick_unlock_file(&app)?;
-        if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|e| format!("quick unlock directory: {e}"))?; }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("quick unlock directory: {e}"))?;
+        }
         let mut records = read_quick_records(&path);
-        if let Some(existing) = records.iter_mut().find(|r| r.vault == vault_path) { existing.data = encrypted; }
-        else { records.push(QuickUnlockRecord { vault: vault_path, data: encrypted }); }
+        if let Some(existing) = records.iter_mut().find(|r| r.vault == vault_path) {
+            existing.data = encrypted;
+        } else {
+            records.push(QuickUnlockRecord {
+                vault: vault_path,
+                data: encrypted,
+            });
+        }
         write_quick_records(&path, &records)
     }
-    #[cfg(not(windows))]
-    { let _ = (app, vault_path, secret); Err("quick unlock is Windows-only".into()) }
+    #[cfg(all(not(windows), not(target_os = "android")))]
+    {
+        let _ = (app, vault_path, secret);
+        Err("quick unlock is unsupported on this platform".into())
+    }
 }
 #[tauri::command]
 async fn quick_unlock_load(window: tauri::WebviewWindow, app: tauri::AppHandle, vault_path: String) -> Result<Vec<u8>, String> {
@@ -695,12 +739,36 @@ fn load_verified_credential(app: tauri::AppHandle, vault_path: String) -> Result
             },
         )
     }
-    #[cfg(not(windows))]
-    { let _ = (app, vault_path); Err("HELLO_UNAVAILABLE".into()) }
+    #[cfg(target_os = "android")]
+    {
+        if app.keytree_android().biometric_status() != "available" {
+            return Err("HELLO_UNAVAILABLE".into());
+        }
+        hello_gated(
+            || {
+                app.keytree_android()
+                    .biometric_verify("解锁 KeyTree", Some("验证指纹、面容或设备锁屏以快速解锁"))
+            },
+            || {
+                let path = quick_unlock_file(&app)?;
+                let record = read_quick_records(&path)
+                    .into_iter()
+                    .find(|r| r.vault == vault_path)
+                    .ok_or_else(|| "No quick unlock credential".to_string())?;
+                app.keytree_android()
+                    .keystore_decrypt(ANDROID_QUICK_UNLOCK_ALIAS, &record.data)
+            },
+        )
+    }
+    #[cfg(all(not(windows), not(target_os = "android")))]
+    {
+        let _ = (app, vault_path);
+        Err("HELLO_UNAVAILABLE".into())
+    }
 }
 #[tauri::command]
 fn quick_unlock_exists(app: tauri::AppHandle, vault_path: String) -> bool {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "android"))]
     {
         let Ok(path) = quick_unlock_file(&app) else {
             return false;
@@ -709,7 +777,7 @@ fn quick_unlock_exists(app: tauri::AppHandle, vault_path: String) -> bool {
             .iter()
             .any(|r| r.vault == vault_path)
     }
-    #[cfg(not(windows))]
+    #[cfg(all(not(windows), not(target_os = "android")))]
     {
         let _ = (app, vault_path);
         false
@@ -722,13 +790,21 @@ fn quick_unlock_clear(window: tauri::WebviewWindow, app: tauri::AppHandle, vault
     require_main_window(&window)?;
     let Ok(path) = quick_unlock_file(&app) else { return Ok(()); };
     match vault_path {
-        None => match std::fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!("clear quick unlock credential: {e}")),
-        },
+        None => {
+            #[cfg(target_os = "android")]
+            let _ = app.keytree_android().keystore_delete(ANDROID_QUICK_UNLOCK_ALIAS);
+            match std::fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(format!("clear quick unlock credential: {e}")),
+            }
+        }
         Some(vp) => {
             let remaining: Vec<QuickUnlockRecord> = read_quick_records(&path).into_iter().filter(|r| r.vault != vp).collect();
+            #[cfg(target_os = "android")]
+            if remaining.is_empty() {
+                let _ = app.keytree_android().keystore_delete(ANDROID_QUICK_UNLOCK_ALIAS);
+            }
             write_quick_records(&path, &remaining)
         }
     }
@@ -745,7 +821,11 @@ fn set_screenshot_protection(app: tauri::AppHandle, enable: bool) -> Result<(), 
             }
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "android")]
+    {
+        app.keytree_android().set_screenshot_protection(enable)?;
+    }
+    #[cfg(all(not(windows), not(target_os = "android")))]
     {
         let _ = app;
     }
@@ -868,8 +948,17 @@ async fn copy_secret(window: tauri::WebviewWindow, app: tauri::AppHandle, text: 
         tauri::async_runtime::spawn_blocking(move || secure_clipboard::copy(&app, owner as HWND, &text, clear_after_ms, generation))
             .await.map_err(|_| "CLIPBOARD_WRITE_FAILED".to_string())?
     }
-    #[cfg(not(windows))]
-    { let _ = (app, text, clear_after_ms); Err("CLIPBOARD_UNAVAILABLE".into()) }
+    #[cfg(target_os = "android")]
+    {
+        tauri::async_runtime::spawn_blocking(move || secure_clipboard::copy(&app, &text, clear_after_ms))
+            .await
+            .map_err(|_| "CLIPBOARD_WRITE_FAILED".to_string())?
+    }
+    #[cfg(all(not(windows), not(target_os = "android")))]
+    {
+        let _ = (app, text, clear_after_ms);
+        Err("CLIPBOARD_UNAVAILABLE".into())
+    }
 }
 
 #[tauri::command]
@@ -977,6 +1066,7 @@ fn cancel_auto_type(window: tauri::WebviewWindow) -> Result<(), String> {
 }
 #[tauri::command]
 fn show_main_window(app: tauri::AppHandle) {
+    #[cfg(desktop)]
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
@@ -985,22 +1075,37 @@ fn show_main_window(app: tauri::AppHandle) {
         #[cfg(windows)]
         apply_capture_protection(&window);
     }
+    #[cfg(mobile)]
+    {
+        let _ = app;
+    }
 }
 
 /// 收起快速面板
 #[tauri::command]
 fn hide_panel(app: tauri::AppHandle) {
+    #[cfg(desktop)]
     if let Some(window) = app.get_webview_window("panel") {
         let _ = window.hide();
+    }
+    #[cfg(mobile)]
+    {
+        let _ = app;
     }
 }
 
 /// 显示/隐藏快速面板（也供前端在测试或按钮里手动调用）
 #[tauri::command]
 fn toggle_panel(app: tauri::AppHandle) {
+    #[cfg(desktop)]
     toggle_panel_impl(&app);
+    #[cfg(mobile)]
+    {
+        let _ = app;
+    }
 }
 
+#[cfg(desktop)]
 fn toggle_panel_impl(app: &tauri::AppHandle) {
     let Some(panel) = app.get_webview_window("panel") else {
         return;
@@ -1034,6 +1139,7 @@ fn toggle_panel_impl(app: &tauri::AppHandle) {
 }
 
 /// 托盘状态图标：锁定 / 已解锁两枚（形状 + 颜色都不同，扫一眼就能分辨）
+#[cfg(desktop)]
 fn tray_state_icon(unlocked: bool) -> tauri::image::Image<'static> {
     let bytes: &'static [u8] = if unlocked {
         include_bytes!("../icons/tray-unlocked.png")
@@ -1046,28 +1152,39 @@ fn tray_state_icon(unlocked: bool) -> tauri::image::Image<'static> {
 /// 前端报告库状态，切换托盘图标 + tooltip
 #[tauri::command]
 fn set_tray_state(app: tauri::AppHandle, unlocked: bool) -> Result<(), String> {
-    let Some(tray) = app.tray_by_id("keytree-tray") else {
-        return Ok(());
-    };
-    tray.set_icon(Some(tray_state_icon(unlocked)))
-        .map_err(|e| format!("切换托盘图标失败：{e}"))?;
-    let tip = if unlocked {
-        "KeyTree · 已解锁"
-    } else {
-        "KeyTree · 已锁定"
-    };
-    tray.set_tooltip(Some(tip))
-        .map_err(|e| format!("更新托盘提示失败：{e}"))?;
+    #[cfg(desktop)]
+    {
+        let Some(tray) = app.tray_by_id("keytree-tray") else {
+            return Ok(());
+        };
+        tray.set_icon(Some(tray_state_icon(unlocked)))
+            .map_err(|e| format!("切换托盘图标失败：{e}"))?;
+        let tip = if unlocked {
+            "KeyTree · 已解锁"
+        } else {
+            "KeyTree · 已锁定"
+        };
+        tray.set_tooltip(Some(tip))
+            .map_err(|e| format!("更新托盘提示失败：{e}"))?;
+    }
+    #[cfg(mobile)]
+    {
+        let _ = (app, unlocked);
+    }
     Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .manage(shortcuts::ShortcutManager::new())
         .manage(audit::AuditStore::new())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_http::init())
+        .plugin(tauri_plugin_keytree_android::init());
+
+    #[cfg(desktop)]
+    let builder = builder
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
@@ -1084,9 +1201,18 @@ pub fn run() {
                     }
                 })
                 .build(),
-        )
+        );
+
+    builder
         .invoke_handler(tauri::generate_handler![
             read_vault,
+            argon2_native::argon2_hash,
+            mobile_vaults::platform_info,
+            mobile_vaults::mobile_new_vault_path,
+            mobile_vaults::mobile_list_managed_vaults,
+            mobile_vaults::mobile_import_vault,
+            mobile_vaults::mobile_pick_keyfile,
+            mobile_vaults::mobile_export_bytes,
             webdav::webdav_get_config,
             webdav::webdav_save_config,
             webdav::webdav_forget_config,
@@ -1094,6 +1220,7 @@ pub fn run() {
             webdav::webdav_prepare_sync,
             webdav::webdav_commit_sync,
             webdav::webdav_cancel_sync,
+            webdav::webdav_pull_new_vault,
             public_header::read_public_header,
             write_vault,
             snapshots::snapshot_list,
@@ -1131,10 +1258,12 @@ pub fn run() {
             audit::audit_append
         ])
         .setup(move |app| {
+            webdav::init_app_handle(app.handle().clone());
             let app_data_dir = app.path().app_data_dir().ok();
+            #[cfg(desktop)]
             app.state::<shortcuts::ShortcutManager>().initialize(
                 app_data_dir.as_ref().map(|dir| dir.join("shortcut-config.json")),
-                |shortcut| app.global_shortcut().register(*shortcut).map_err(|_| ())
+                |shortcut| app.global_shortcut().register(*shortcut).map_err(|_| ()),
             );
             app.state::<audit::AuditStore>().initialize(app_data_dir);
 
@@ -1142,78 +1271,82 @@ pub fn run() {
             #[cfg(windows)]
             syswatch::start(app.handle().clone());
 
-            // 快速面板失焦自动收起
-            if let Some(panel) = app.get_webview_window("panel") {
-                let handle = panel.clone();
-                panel.on_window_event(move |event| {
-                    if let tauri::WindowEvent::Focused(false) = event {
-                        let _ = handle.hide();
-                    }
-                });
-            }
-
-            // 系统托盘：显示主窗 / 锁定 / 退出（唯一正常退出入口）
+            // 桌面端：快速面板、系统托盘与最小化到托盘
+            #[cfg(desktop)]
             {
-                use tauri::menu::{Menu, MenuItem};
-                use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-
-                let show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
-                let lock = MenuItem::with_id(app, "lock", "锁定密码库", true, None::<&str>)?;
-                let quit = MenuItem::with_id(app, "quit", "退出 KeyTree", true, None::<&str>)?;
-                let menu = Menu::with_items(app, &[&show, &lock, &quit])?;
-
-                TrayIconBuilder::with_id("keytree-tray")
-                    // 默认锁定态：启动时库是锁着的，图标如实反映
-                    .icon(tray_state_icon(false))
-                    .tooltip("KeyTree · 已锁定")
-                    .menu(&menu)
-                    .show_menu_on_left_click(false)
-                    .on_menu_event(|app, event| match event.id.as_ref() {
-                        "show" => show_main_window(app.clone()),
-                        "lock" => {
-                            cancel_auto_type_now();
-                            secure_clipboard::clear_owned_best_effort(app);
-                            if let Some(window) = app.get_webview_window("main") {
-                                let _ = window.emit("keytree:tray-lock", ());
-                            }
+                // 快速面板失焦自动收起
+                if let Some(panel) = app.get_webview_window("panel") {
+                    let handle = panel.clone();
+                    panel.on_window_event(move |event| {
+                        if let tauri::WindowEvent::Focused(false) = event {
+                            let _ = handle.hide();
                         }
-                        "quit" => app.exit(0),
-                        _ => {}
-                    })
-                    .on_tray_icon_event(|tray, event| {
-                        // 左键单击托盘：切换主窗口显示/隐藏
-                        if let TrayIconEvent::Click {
-                            button: MouseButton::Left,
-                            button_state: MouseButtonState::Up,
-                            ..
-                        } = event
-                        {
-                            let app = tray.app_handle();
-                            if let Some(window) = app.get_webview_window("main") {
-                                if window.is_visible().unwrap_or(false)
-                                    && window.is_focused().unwrap_or(false)
-                                {
-                                    let _ = window.hide();
-                                } else {
-                                    show_main_window(app.clone());
+                    });
+                }
+
+                // 系统托盘：显示主窗 / 锁定 / 退出（唯一正常退出入口）
+                {
+                    use tauri::menu::{Menu, MenuItem};
+                    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+                    let show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+                    let lock = MenuItem::with_id(app, "lock", "锁定密码库", true, None::<&str>)?;
+                    let quit = MenuItem::with_id(app, "quit", "退出 KeyTree", true, None::<&str>)?;
+                    let menu = Menu::with_items(app, &[&show, &lock, &quit])?;
+
+                    TrayIconBuilder::with_id("keytree-tray")
+                        // 默认锁定态：启动时库是锁着的，图标如实反映
+                        .icon(tray_state_icon(false))
+                        .tooltip("KeyTree · 已锁定")
+                        .menu(&menu)
+                        .show_menu_on_left_click(false)
+                        .on_menu_event(|app, event| match event.id.as_ref() {
+                            "show" => show_main_window(app.clone()),
+                            "lock" => {
+                                cancel_auto_type_now();
+                                secure_clipboard::clear_owned_best_effort(app);
+                                if let Some(window) = app.get_webview_window("main") {
+                                    let _ = window.emit("keytree:tray-lock", ());
                                 }
                             }
-                        }
-                    })
-                    .build(app)?;
-            }
+                            "quit" => app.exit(0),
+                            _ => {}
+                        })
+                        .on_tray_icon_event(|tray, event| {
+                            // 左键单击托盘：切换主窗口显示/隐藏
+                            if let TrayIconEvent::Click {
+                                button: MouseButton::Left,
+                                button_state: MouseButtonState::Up,
+                                ..
+                            } = event
+                            {
+                                let app = tray.app_handle();
+                                if let Some(window) = app.get_webview_window("main") {
+                                    if window.is_visible().unwrap_or(false)
+                                        && window.is_focused().unwrap_or(false)
+                                    {
+                                        let _ = window.hide();
+                                    } else {
+                                        show_main_window(app.clone());
+                                    }
+                                }
+                            }
+                        })
+                        .build(app)?;
+                }
 
-            // 关闭主窗口 = 最小化到托盘（不退出）；真正退出只走托盘菜单
-            if let Some(main) = app.get_webview_window("main") {
-                let handle = app.handle().clone();
-                main.on_window_event(move |event| match event {
-                    tauri::WindowEvent::CloseRequested { api, .. } => {
-                        api.prevent_close();
-                        let _ = handle.get_webview_window("main").map(|w| w.hide());
-                    }
-                    tauri::WindowEvent::Focused(false) => capture_foreground(),
-                    _ => {}
-                });
+                // 关闭主窗口 = 最小化到托盘（不退出）；真正退出只走托盘菜单
+                if let Some(main) = app.get_webview_window("main") {
+                    let handle = app.handle().clone();
+                    main.on_window_event(move |event| match event {
+                        tauri::WindowEvent::CloseRequested { api, .. } => {
+                            api.prevent_close();
+                            let _ = handle.get_webview_window("main").map(|w| w.hide());
+                        }
+                        tauri::WindowEvent::Focused(false) => capture_foreground(),
+                        _ => {}
+                    });
+                }
             }
 
             Ok(())

@@ -11,8 +11,10 @@ import { computed, onMounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { useVault } from "../composables/useVault";
-import { settings, removeRecentVault, type VaultMeta } from "../lib/settings";
+import { settings, removeRecentVault, upsertVault, type VaultMeta } from "../lib/settings";
 import { credentialCachingAllowed } from "../lib/quick-unlock";
+import { biometricLabel, biometricShortLabel, platform } from "../lib/platform";
+import { webdavErrorMessage } from "../lib/webdav";
 import logoUrl from "../../assets/logo-256.png";
 import PublicPasswordHint from "./PublicPasswordHint.vue";
 
@@ -29,8 +31,8 @@ const {
   clearError,
 } = useVault();
 
-type Mode = "recent" | "open" | "create";
-const mode = ref<Mode>(settings.vaults.length ? "recent" : "open");
+type Mode = "recent" | "open" | "webdav" | "create";
+const mode = ref<Mode>(settings.vaults.length ? "recent" : platform.isAndroid ? "webdav" : "open");
 const path = ref(settings.lastVaultPath);
 const password = ref("");
 const showPassword = ref(false);
@@ -39,21 +41,33 @@ const confirm = ref("");
 const localError = ref("");
 const keyFilePath = ref("");
 const keyFileBytes = ref<Uint8Array | null>(null);
-/** Hello 可用 且 本机有这个库的 DPAPI 密钥副本时才亮 */
+/** 移动端 WebDAV 直接拉取表单 */
+const webdavUrl = ref("");
+const webdavUser = ref("");
+const webdavPass = ref("");
+const webdavVaultName = ref("");
+const webdavPulling = ref(false);
+/** 生物识别 / Hello 可用 且 本机有这个库的凭据副本时才亮 */
 const helloReady = ref(false);
-/** 每张最近库卡片是否支持 Hello（进页面时批量探测） */
+/** 每张最近库卡片是否支持快速解锁（进页面时批量探测） */
 const helloMap = ref<Record<string, boolean>>({});
 
 const canSubmit = computed(() => {
-  if (busy.value) return false;
+  if (busy.value || webdavPulling.value) return false;
   if (mode.value === "create") return !!password.value && password.value === confirm.value;
+  if (mode.value === "webdav") return !!webdavUrl.value.trim() && !!webdavUser.value.trim() && !!webdavPass.value;
   return !!path.value && !!password.value;
 });
 
 const tabs = computed(() => {
   const list: Array<{ key: Mode; label: string }> = [];
   if (settings.vaults.length) list.push({ key: "recent", label: "最近" });
-  list.push({ key: "open", label: "打开" });
+  if (platform.isAndroid) {
+    list.push({ key: "webdav", label: "WebDAV" });
+    list.push({ key: "open", label: "导入" });
+  } else {
+    list.push({ key: "open", label: "打开" });
+  }
   list.push({ key: "create", label: "新建" });
   return list;
 });
@@ -193,19 +207,35 @@ function removeRecent(vault: VaultMeta) {
 async function pickKeyFile() {
   localError.value = "";
   try {
+    if (platform.isAndroid) {
+      const res = await invoke<{ cancelled: boolean; name?: string | null; bytes?: number[] | null }>("mobile_pick_keyfile");
+      if (res.cancelled || !res.bytes) return;
+      keyFilePath.value = res.name || "已选择的密钥文件";
+      keyFileBytes.value = new Uint8Array(res.bytes);
+      return;
+    }
     const picked = await open({ multiple: false });
     if (typeof picked !== "string") return;
     const bytes = await invoke<number[]>("read_vault", { path: picked });
     keyFilePath.value = picked;
     keyFileBytes.value = new Uint8Array(bytes);
   } catch (e) {
-    localError.value = `读取密钥文件失败：${(e as Error).message}`;
+    localError.value = `读取密钥文件失败：${typeof e === "string" ? e : (e as Error).message}`;
   }
 }
 
 async function pickFile() {
   localError.value = "";
   try {
+    if (platform.isAndroid) {
+      const res = await invoke<{ cancelled: boolean; path?: string | null; name?: string | null }>("mobile_import_vault");
+      if (res.cancelled || !res.path) return;
+      upsertVault(res.path);
+      settings.lastVaultPath = res.path;
+      path.value = res.path;
+      mode.value = "recent";
+      return;
+    }
     const picked = await open({
       multiple: false,
       filters: [{ name: "KeePass 数据库", extensions: ["kdbx"] }],
@@ -216,7 +246,31 @@ async function pickFile() {
       mode.value = "open";
     }
   } catch (e) {
-    localError.value = `选择文件失败：${(e as Error).message}`;
+    localError.value = `选择文件失败：${typeof e === "string" ? e : (e as Error).message}`;
+  }
+}
+
+async function pullFromWebdav() {
+  if (webdavPulling.value) return;
+  localError.value = "";
+  clearError();
+  webdavPulling.value = true;
+  try {
+    const res = await invoke<{ path: string; name: string; etagStatus: string }>("webdav_pull_new_vault", {
+      url: webdavUrl.value.trim(),
+      username: webdavUser.value.trim(),
+      password: webdavPass.value,
+      vaultName: webdavVaultName.value.trim() || null,
+    });
+    upsertVault(res.path);
+    settings.lastVaultPath = res.path;
+    path.value = res.path;
+    webdavPass.value = "";
+    mode.value = "recent";
+  } catch (e) {
+    localError.value = webdavErrorMessage(e);
+  } finally {
+    webdavPulling.value = false;
   }
 }
 
@@ -224,6 +278,10 @@ async function submit() {
   if (!canSubmit.value) return;
   localError.value = "";
   clearError();
+  if (mode.value === "webdav") {
+    await pullFromWebdav();
+    return;
+  }
   if (mode.value !== "create") {
     const ok = await openVault(path.value, password.value, keyFileBytes.value);
     if (!ok) await refreshBackup();
@@ -233,11 +291,19 @@ async function submit() {
     localError.value = "两次输入的主密码不一致";
     return;
   }
-  const target = await save({
-    defaultPath: `${name.value.trim() || "我的密码库"}.kdbx`,
-    filters: [{ name: "KeePass 数据库", extensions: ["kdbx"] }],
-  });
-  if (typeof target !== "string") return;
+  let target: string | null = null;
+  if (platform.isAndroid) {
+    target = await invoke<string>("mobile_new_vault_path", {
+      name: name.value.trim() || "我的密码库",
+    });
+  } else {
+    const picked = await save({
+      defaultPath: `${name.value.trim() || "我的密码库"}.kdbx`,
+      filters: [{ name: "KeePass 数据库", extensions: ["kdbx"] }],
+    });
+    target = typeof picked === "string" ? picked : null;
+  }
+  if (!target) return;
   const ok = await createVault(
     target,
     name.value.trim(),
@@ -251,14 +317,30 @@ async function submit() {
 }
 
 onMounted(async () => {
+  if (platform.isAndroid) {
+    try {
+      const managed = await invoke<Array<{ path: string; name: string }>>("mobile_list_managed_vaults");
+      for (const item of managed) {
+        if (!settings.vaults.some((v) => v.path === item.path)) {
+          upsertVault(item.path);
+        }
+      }
+      if (!path.value && settings.vaults.length) {
+        path.value = settings.vaults[0].path;
+        mode.value = "recent";
+      }
+    } catch {
+      // 忽略目录枚举异常
+    }
+  }
   void refreshHello();
   void refreshCardBadges();
   void refreshBackup();
-  // spec §6.1：启动先试 Hello，失败再回落到主密码。只在本进程第一次挂载时做。
+  // spec §6.1：启动先试快速解锁，失败再回落到主密码。只在本进程第一次挂载时做。
   if (autoHelloAttempted) return;
   autoHelloAttempted = true;
   if (!credentialCachingAllowed() || !settings.autoHelloUnlock) return;
-  if (mode.value === "create" || !path.value) return;
+  if (mode.value === "create" || mode.value === "webdav" || !path.value) return;
   // 让窗口先画出来，系统验证框不会盖在空白窗口上
   await new Promise((resolve) => window.setTimeout(resolve, 600));
   // 用户已经在输密码了就别打断
@@ -282,10 +364,10 @@ const shownError = computed(() => localError.value || error.value);
 <template>
   <!-- 整页不留滚动：窗口再矮也只让卡片内部兜底 -->
   <div
-    class="flex h-screen items-center justify-center overflow-hidden bg-[#faf6f1] px-4 py-3"
+    class="app-viewport safe-top safe-bottom flex items-center justify-center overflow-hidden bg-[#faf6f1] px-4 py-3"
   >
     <div
-      class="flex max-h-full w-full max-w-md flex-col overflow-y-auto rounded-[2rem] border border-stone-200 p-6"
+      class="flex max-h-full w-full max-w-md flex-col overflow-y-auto rounded-[2rem] border border-stone-200 p-5 sm:p-6"
     >
       <!-- 品牌区 -->
       <div class="mb-4 text-center">
@@ -295,9 +377,11 @@ const shownError = computed(() => localError.value || error.value);
           {{
             mode === "recent"
               ? "选择一个密码库解锁"
-              : mode === "open"
-                ? "打开你的密码库"
-                : "创建一个新的密码库"
+              : mode === "webdav"
+                ? "从 WebDAV 拉取电脑端密码库"
+                : mode === "open"
+                  ? platform.isAndroid ? "导入手机中的 .kdbx 文件" : "打开你的密码库"
+                  : "创建一个新的密码库"
           }}
         </p>
       </div>
@@ -355,7 +439,7 @@ const shownError = computed(() => localError.value || error.value);
               class="shrink-0 rounded-full border border-[#8b9d77] bg-[#8b9d77]/15 px-2 py-0.5 text-[10px] text-[#5c4033]"
               title="本机有此库的快速解锁密钥"
             >
-              Hello
+              {{ biometricShortLabel }}
             </span>
           </button>
           <button
@@ -373,7 +457,55 @@ const shownError = computed(() => localError.value || error.value);
         </p>
       </div>
 
-      <!-- 打开：库路径 -->
+      <!-- WebDAV 直接拉取（手机端常用） -->
+      <template v-if="mode === 'webdav'">
+        <div class="mb-3 space-y-2.5">
+          <div>
+            <label class="mb-1 block text-xs font-medium text-stone-700">WebDAV .kdbx 文件地址</label>
+            <input
+              v-model="webdavUrl"
+              type="url"
+              class="w-full rounded-full border border-stone-200 bg-white px-4 py-2.5 text-sm text-stone-800 placeholder:text-stone-400 focus:border-stone-400 focus:outline-none focus:ring-2 focus:ring-stone-200"
+              placeholder="https://dav.jianguoyun.com/dav/.../vault.kdbx"
+            />
+          </div>
+          <div>
+            <label class="mb-1 block text-xs font-medium text-stone-700">账号</label>
+            <input
+              v-model="webdavUser"
+              type="text"
+              autocomplete="username"
+              class="w-full rounded-full border border-stone-200 bg-white px-4 py-2.5 text-sm text-stone-800 placeholder:text-stone-400 focus:border-stone-400 focus:outline-none focus:ring-2 focus:ring-stone-200"
+              placeholder="网盘登录账号或邮箱"
+            />
+          </div>
+          <div>
+            <label class="mb-1 block text-xs font-medium text-stone-700">应用专用密码</label>
+            <input
+              v-model="webdavPass"
+              type="password"
+              autocomplete="current-password"
+              class="w-full rounded-full border border-stone-200 bg-white px-4 py-2.5 text-sm text-stone-800 placeholder:text-stone-400 focus:border-stone-400 focus:outline-none focus:ring-2 focus:ring-stone-200"
+              placeholder="WebDAV 应用密码（非主密码）"
+              @keyup.enter="submit"
+            />
+          </div>
+          <div>
+            <label class="mb-1 block text-xs font-medium text-stone-700">本地显示名称（可选）</label>
+            <input
+              v-model="webdavVaultName"
+              type="text"
+              class="w-full rounded-full border border-stone-200 bg-white px-4 py-2.5 text-sm text-stone-800 placeholder:text-stone-400 focus:border-stone-400 focus:outline-none focus:ring-2 focus:ring-stone-200"
+              placeholder="留空自动使用远端文件名"
+            />
+          </div>
+          <p class="text-[11px] leading-relaxed text-stone-500">
+            会先只读拉取远端加密文件并保存到本机私有目录，再由你输入主密码解锁；拉取完成后自动关联同步。
+          </p>
+        </div>
+      </template>
+
+      <!-- 打开/导入：库路径 -->
       <button
         v-if="mode === 'open'"
         class="mb-3 flex w-full items-center gap-2 rounded-full border border-stone-200 bg-white px-5 py-2.5 text-left text-xs transition-colors duration-300 hover:border-stone-300"
@@ -388,7 +520,7 @@ const shownError = computed(() => localError.value || error.value);
           />
         </svg>
         <span class="truncate" :class="path ? 'text-stone-600' : 'text-stone-400'">
-          {{ path || "点击选择 .kdbx 文件" }}
+          {{ path || (platform.isAndroid ? "点击从手机选择并导入 .kdbx 文件" : "点击选择 .kdbx 文件") }}
         </span>
       </button>
 
@@ -403,7 +535,7 @@ const shownError = computed(() => localError.value || error.value);
       </template>
 
       <!-- 主密码（最近/打开两个模式共用；新建的确认框在下面） -->
-      <template v-if="mode !== 'create'">
+      <template v-if="mode === 'recent' || mode === 'open'">
         <label class="mb-1 block text-sm font-medium text-stone-700">
           {{ mode === "recent" ? "所选库的主密码" : "主密码" }}
         </label>
@@ -471,7 +603,7 @@ const shownError = computed(() => localError.value || error.value);
         </details>
       </template>
 
-      <PublicPasswordHint :path="path" :mode="mode" />
+      <PublicPasswordHint v-if="mode === 'recent' || mode === 'open'" :path="path" :mode="mode" />
 
       <!-- 新建：确认密码 -->
       <template v-if="mode === 'create'">
@@ -543,12 +675,22 @@ const shownError = computed(() => localError.value || error.value);
         :disabled="!canSubmit"
         @click="submit"
       >
-        {{ busy ? "处理中…" : mode === "create" ? "创建密码库" : "解锁" }}
+        {{
+          webdavPulling
+            ? "正在拉取密码库…"
+            : busy
+              ? "处理中…"
+              : mode === "create"
+                ? "创建密码库"
+                : mode === "webdav"
+                  ? "拉取并保存"
+                  : "解锁"
+        }}
       </button>
 
-      <!-- Windows Hello 快速解锁：本机存有 DPAPI 密钥副本时可用 -->
+      <!-- 快速解锁：本机存有加密凭据副本时可用 -->
       <button
-        v-if="mode !== 'create'"
+        v-if="mode === 'recent' || mode === 'open'"
         class="hello mb-3 flex w-full items-center justify-center gap-2 rounded-full px-6 py-2.5 text-sm font-medium transition-colors duration-300 disabled:cursor-not-allowed disabled:opacity-60"
         :class="
           helloReady
@@ -560,7 +702,7 @@ const shownError = computed(() => localError.value || error.value);
         :title="
           helloReady
             ? '用指纹 / 人脸 / PIN 快速解锁'
-            : '需先在 Windows 设置指纹或 PIN，并用主密码成功解锁过一次'
+            : `需先在系统中设置锁屏或指纹，并用主密码成功解锁过一次`
         "
         @click="helloSubmit()"
       >
@@ -580,10 +722,10 @@ const shownError = computed(() => localError.value || error.value);
             stroke-width="1.5"
           />
         </svg>
-        用 Windows Hello 快速解锁
+        用{{ biometricLabel }}快速解锁
       </button>
 
-      <p v-if="mode !== 'create'" class="text-center text-xs text-stone-500">
+      <p v-if="mode === 'recent' || mode === 'open'" class="text-center text-xs text-stone-500">
         忘记主密码？库里数据
         <span class="font-medium text-[#8b2332]">无法恢复</span>
       </p>
@@ -660,7 +802,7 @@ const shownError = computed(() => localError.value || error.value);
   }
 }
 
-@media (max-height: 640px) {
+@media (max-height: 640px) and (min-width: 768px) {
   .hello {
     display: none;
   }
